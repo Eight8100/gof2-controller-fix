@@ -1,20 +1,20 @@
-# Galaxy on Fire 2 Full HD — macOS Controller Crash Fix
+# Galaxy on Fire 2 Full HD: macOS Controller Crash Fix
 
-Fixes the bug where **Galaxy on Fire 2 Full HD** (Mac App Store) refuses to launch
-if a game controller is connected. The app bounces in the Dock once or twice and
-vanishes.
+Fixes a crash that prevents **Galaxy on Fire 2 Full HD** from launching when a controller is connected. The app bounces in the Dock once or twice, then closes.
 
-Affects macOS Big Sur (11) and later. Works on both Intel and Apple Silicon.
+Works on **macOS Big Sur (11) and later**, on both Intel and Apple Silicon.
 
-The fix is applied at runtime via library injection. **The app bundle is never
-modified**, so its code signature stays intact and App Store receipt validation
-is unaffected.
-
----
+The fix is applied at runtime using library injection. The original app bundle is not modified, so its code signature and App Store receipt remain intact. 
 
 ## Install
 
-Requires Xcode command line tools (`xcode-select --install`).
+Requires Xcode Command Line Tools:
+
+```bash
+xcode-select --install
+```
+
+Then:
 
 ```bash
 git clone https://github.com/Eight8100/gof2-controller-fix.git
@@ -22,75 +22,23 @@ cd gof2-controller-fix
 ./install.sh
 ```
 
-This builds the shim into `~/.gof2fix/` and creates
-**Galaxy on Fire 2 (Controller Fix).app** in `~/Applications`.
+This builds the fix in `~/.gof2fix/` and creates:
 
-Launch the game with that from now on. The original app still crashes with a
-controller attached, because nothing about it was changed.
+**Galaxy on Fire 2 (Controller Fix).app**
 
----
+Launch the game using this app from now on. The original app will still crash when a controller is connected. 
 
-## The bug
+## Why it crashes
 
-The game predates Apple's GameController.framework (macOS 10.9), so it reads
-controllers through the low-level IOKit HID API, using
-[DDHidLib](https://github.com/Daij-Djan/DDHidLib) — Dave Dribin's 2007
-Objective-C wrapper around IOHIDLib, bundled at `Contents/Frameworks/DDHidLib`.
+The game uses the old **DDHidLib** library to detect controllers through macOS's low-level IOKit HID system.
 
-At startup, `+[DDHidJoystick allJoysticks]` enumerates every joystick and
-gamepad in the IO registry and calls `IOCreatePlugInInterfaceForService` on each,
-requesting plugin type `kIOHIDDeviceUserClientTypeID`
-(`FA12FA38-6F1A-11D4-BA0C-0005028F18D5`).
+Since macOS Big Sur, recognised controllers also create a synthetic HID device called `GamePad-1`. DDHidLib tries to open this device using a private Apple plugin that third-party apps cannot load. The operation fails with `kIOReturnNoResources`. 
 
-Since Big Sur, macOS creates a **synthetic HID node** alongside any recognised
-game controller — this is the plumbing behind GameController.framework, which
-makes Xbox, PlayStation and MFi pads all present a uniform interface. That node
-appears in the registry as `GamePad-1`.
-
-Compare what each device advertises for that plugin type:
-
-```
-"Product" = "Controller"      →  IOHIDFamily.kext/…/IOHIDLib.plugin
-"Product" = "GamePad-1"       →  AppleSyntheticGameController.kext/…/AppleSyntheticGameController.plugin
-```
-
-Every ordinary HID device on the system maps that UUID to the public
-`IOHIDLib.plugin`. The synthetic node maps it to a **private Apple plugin** that
-a third-party sandboxed process cannot load. The call returns
-`kIOReturnNoResources` — nothing is denied, there is simply nothing loadable.
-
-DDHidLib then does this, in
-`+[DDHidDevice addDevice:withClass:skipZeroLocations:toDeviceList:]`:
-
-```objc
-@try
-{
-    ...
-    if (device == nil)
-    {
-        NSXRaiseError(error);
-    }
-    ...
-}
-@finally
-{
-    IOObjectRelease(hidDevice);
-}
-```
-
-A `@try`. A `@finally`. **No `@catch`.** The exception escapes the enumeration
-loop, nothing handles it, and the app aborts — before it ever reaches the real
-controller, which advertises the normal plugin and would have worked fine.
-
-That explains every symptom: it started at Big Sur because that is when the
-synthetic node arrived; it happens with every controller and every transport
-because macOS creates the node for all of them; and there is no sandbox or TCC
-denial anywhere in the log, because nothing is being refused.
+DDHidLib handles the failure with `@try` and `@finally`, but has no `@catch`. The resulting exception escapes the device enumeration loop and crashes the game before it reaches the actual controller. 
 
 ## The fix
 
-Swizzle that one method and wrap the original call in a `@try/@catch`, so a
-device that cannot be opened is skipped instead of fatal:
+The shim swizzles the affected method and adds `@try/@catch`. If a HID device cannot be opened, it is skipped instead of crashing the game:
 
 ```objc
 @try {
@@ -101,38 +49,23 @@ device that cannot be opened is skipped instead of fatal:
 }
 ```
 
-The original's `@finally` has already released the `io_object`, so there is
-nothing to clean up.
-
-Delivered with `DYLD_INSERT_LIBRARIES` at launch. Patching the bundled dylib on
-disk also works technically, but breaks the bundle's signature seal and macOS
-then refuses to launch the app with *"does not support the latest receipt
-validation requirements"*. Injection avoids that entirely.
+The fix is injected at launch using `DYLD_INSERT_LIBRARIES`, leaving the original app untouched. 
 
 ## Notes
 
-- **The shim is built `-arch x86_64` deliberately.** The game is an x86_64
-  binary; on Apple Silicon it runs under Rosetta 2, and an injected library must
-  match the translated process rather than the host CPU. Building it arm64 will
-  fail to load.
-- Ad-hoc signing (`codesign -f -s -`) is required on Apple Silicon.
-- This relies on macOS continuing to honour `DYLD_INSERT_LIBRARIES` for this
-  binary. Apple has tightened that over the years; if a future release breaks
-  the fix, check that first.
-- Controller button mapping in-game is idiosyncratic, but that is the game's own
-  quirk and is remappable in its settings.
+- The shim is built as **x86_64** because the game itself is x86_64. On Apple Silicon, it runs under Rosetta 2, so the injected library must also be x86_64.
+- Apple Silicon requires ad-hoc signing with `codesign -f -s -`.
+- Future macOS updates could break `DYLD_INSERT_LIBRARIES` support for this app.
+- Controller button mapping is a separate game issue and can be changed in the game's settings. 
 
 ## Credits
 
-Diagnosis and fix by [@Eight8100](https://github.com/Eight8100).
+Diagnosis and fix by **@Eight8100**.
 
-[DDHidLib](https://github.com/Daij-Djan/DDHidLib) is © 2007 Dave Dribin, MIT
-licensed. No DDHidLib code is redistributed here — the shim only patches its
-behaviour at runtime.
+DDHidLib is © 2007 Dave Dribin and is MIT licensed. The shim does not redistribute DDHidLib code.
 
-Fishlabs is defunct and the game is unmaintained. This is an unofficial fix with
-no connection to the original developers or publisher.
+This is an unofficial fix for an unmaintained game. 
 
 ## Licence
 
-MIT — see [LICENSE](LICENSE).
+MIT. See `LICENSE`.
